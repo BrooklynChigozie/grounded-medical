@@ -1,56 +1,61 @@
+"""Read PDF text and preserve character ranges for each page."""
 
-"""
-Extracts text from a digital (non-scanned) PDF using PyMuPDF.
- 
-Returns the full text plus a per-page offset map, so any later chunk
-can be traced back to an exact position in the original document.
-If a page has no extractable text (i.e. it's a scan), it's flagged
-so the caller can fall back to OCR (see ocr.py).
-"""
-import fitz  # PyMuPDF
- 
- 
-def extract_text_with_offsets(pdf_path: str):
-    """
-    Returns:
-        full_text: str — the concatenated text of the whole document
-        pages: list of dicts, one per page:
-            {
-                "page_number": int,
-                "start_offset": int,   # position in full_text where this page starts
-                "end_offset": int,     # position in full_text where this page ends
-                "has_text": bool,      # False means this page is likely scanned/image-only
-            }
-    """
-    doc = fitz.open(pdf_path)
-    full_text = ""
-    pages = []
- 
-    for page_number, page in enumerate(doc, start=1):
-        page_text = page.get_text("text")
-        has_text = len(page_text.strip()) > 0
- 
-        start_offset = len(full_text)
-        full_text += page_text
-        end_offset = len(full_text)
- 
-        pages.append({
-            "page_number": page_number,
-            "start_offset": start_offset,
-            "end_offset": end_offset,
-            "has_text": has_text,
-        })
- 
-        # Keep a separator so offsets from different pages don't blur together
-        full_text += "\n"
- 
-    doc.close()
-    return full_text, pages
- 
- 
-def needs_ocr(pages: list) -> bool:
-    """True if any page had no extractable text layer (i.e. it's scanned)."""
-    return any(not p["has_text"] for p in pages)
+from collections.abc import Callable
+from typing import TypedDict
+
+import fitz
+
+MAX_PDF_PAGES = 50
 
 
+class PageRange(TypedDict):
+    page_number: int
+    start_offset: int
+    end_offset: int
+    has_text: bool
 
+
+class InvalidPDF(ValueError):
+    pass
+
+
+class PDFTooLarge(InvalidPDF):
+    pass
+
+
+def extract_text_with_offsets(
+    pdf_path: str, *, ocr_page: Callable[[fitz.Page], str] | None = None
+) -> tuple[str, list[PageRange]]:
+    parts: list[str] = []
+    pages: list[PageRange] = []
+    offset = 0
+
+    with fitz.open(pdf_path) as document:
+        if not document.is_pdf or document.needs_pass or not len(document):
+            raise InvalidPDF("Supply an unlocked PDF with at least one page.")
+        if len(document) > MAX_PDF_PAGES:
+            raise PDFTooLarge(f"Supply a PDF with at most {MAX_PDF_PAGES} pages.")
+
+        for page_number, page in enumerate(document, start=1):
+            page_text = page.get_text("text")
+            has_text = bool(page_text.strip())
+            if not has_text and ocr_page is not None:
+                page_text = ocr_page(page)
+                has_text = bool(page_text.strip())
+            end_offset = offset + len(page_text)
+            pages.append(
+                {
+                    "page_number": page_number,
+                    "start_offset": offset,
+                    "end_offset": end_offset,
+                    "has_text": has_text,
+                }
+            )
+            parts.append(page_text)
+            offset = end_offset + 1
+
+    return "\n".join(parts) + "\n", pages
+
+
+def needs_ocr(pages: list[PageRange]) -> bool:
+    return any(not page["has_text"] for page in pages)
