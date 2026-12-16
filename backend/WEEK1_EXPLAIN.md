@@ -73,6 +73,36 @@ The upload limit is 10 MiB, 50 pages, and 120,000 extracted characters.
 Explanation accepts up to 12,000 characters. Page offsets refer to the original
 stored extracted text. Citation mapping and verification are later work.
 
+## Week 2 document search
+
+`POST /search` combines cosine similarity from pgvector with BM25+ keyword
+ranking over the selected document's chunks. Keyword matching normalizes case
+and Unicode and retains tokens such as `XZ-17`, `12.5` and `mg/dL`. This
+normalization applies during search. Each returned `text` is an exact slice of
+the stored extracted report at the zero-based, end-exclusive offsets.
+
+Reciprocal rank fusion combines the two ranked lists. `RETRIEVAL_TOP_K` is
+the limit per list and for the fused shortlist. The local cross-encoder scores
+each query–chunk pair in that shortlist and returns up to `FINAL_TOP_K` chunks
+in descending score order. The score ranks candidate evidence for the query.
+Claim verification comes in Week 3.
+
+From `backend/`, run the retrieval checks:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p test_retrieval.py -v
+SAGE_DB_PORT=55442 docker compose -p grounded-medical-sage-week2-check up -d --wait db
+DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55442/copilot_db \
+  RUN_RETRIEVAL_INTEGRATION=1 .venv/bin/python -m unittest discover -s tests -p test_retrieval.py -v
+SAGE_DB_PORT=55442 docker compose -p grounded-medical-sage-week2-check down
+```
+
+The first command checks the three ranking stages without services. The second
+test run exercises real Postgres, pgvector, and the configured embedding and
+reranking models. It uploads a synthetic PDF and checks a code lookup, two
+paraphrased questions, exact source offsets, and document isolation. This
+integration test needs no explanation provider or OCR engine.
+
 ## Run the checks
 
 From `backend/`:
