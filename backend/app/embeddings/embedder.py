@@ -1,41 +1,29 @@
-"""Generate passage and query embeddings locally."""
-
-from functools import cache
-from threading import Lock
-
-import numpy as np
-
+"""
+Wraps a Hugging Face sentence-transformer model to turn chunk text into
+vectors. Model downloads automatically the first time this runs (needs
+internet access once; cached locally after that).
+"""
+from sentence_transformers import SentenceTransformer
 from app.config import EMBEDDING_MODEL
+ 
+_model = None
+ 
+ 
+def get_model():
+    global _model
+    if _model is None:
+        _model = SentenceTransformer(EMBEDDING_MODEL)
+    return _model
+ 
+ 
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    """Returns one embedding vector (as a plain list of floats) per input text."""
+    model = get_model()
+    embeddings = model.encode(texts, normalize_embeddings=True)
+    return embeddings.tolist()
+ 
+ 
+def embed_query(text: str) -> list[float]:
+    """Same as embed_texts but for a single query string."""
+    return embed_texts([text])[0]
 
-_model_lock = Lock()
-
-
-class ModelUnavailable(RuntimeError):
-    pass
-
-
-@cache
-def _embedding_model():
-    from sentence_transformers import SentenceTransformer
-
-    return SentenceTransformer(EMBEDDING_MODEL, device="cpu")
-
-
-def embed_texts(texts: list[str]) -> np.ndarray:
-    try:
-        with _model_lock:
-            model = _embedding_model()
-        return model.encode(
-            texts,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-        )
-    except (OSError, RuntimeError) as exc:
-        raise ModelUnavailable("The embedding model is unavailable.") from exc
-
-
-def embed_query(query: str) -> np.ndarray:
-    if EMBEDDING_MODEL.lower().startswith("baai/bge-"):
-        query = f"Represent this sentence for searching relevant passages: {query}"
-    return embed_texts([query])[0]

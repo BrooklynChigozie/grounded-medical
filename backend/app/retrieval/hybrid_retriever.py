@@ -1,50 +1,39 @@
-"""Combine pgvector and BM25 candidates before reranking."""
-
-import re
-
-from rank_bm25 import BM25Okapi
-
-from app.config import EMBEDDING_MODEL, RETRIEVAL_TOP_K
+"""
+Combines vector similarity search and BM25 keyword search into one
+ranked list, using simple reciprocal-rank fusion (RRF) — a standard,
+easy-to-reason-about way to merge two differently-scaled ranking
+systems without needing to tune score weights by hand.
+"""
+from app.config import RETRIEVAL_TOP_K
 from app.embeddings.embedder import embed_query
-from app.retrieval.vector_store import SearchChunk, get_document, search_chunks
-
-_WORDS = re.compile(r"\w+")
-
-
-class EmbeddingModelMismatch(ValueError):
-    pass
-
-
-def _tokens(text: str) -> list[str]:
-    return _WORDS.findall(text.casefold())
-
-
-def hybrid_retrieve(document_id: int, query: str) -> list[SearchChunk]:
-    if get_document(document_id).embedding_model != EMBEDDING_MODEL:
-        raise EmbeddingModelMismatch
-
-    chunks, vector_offsets = search_chunks(
-        document_id, embed_query(query), RETRIEVAL_TOP_K
-    )
-    if not chunks:
-        return []
-
-    corpus = [_tokens(chunk["text"]) for chunk in chunks]
-    query_tokens = _tokens(query)
-    terms = set(query_tokens)
-    matching = [
-        index for index, tokens in enumerate(corpus) if terms.intersection(tokens)
-    ]
+from app.retrieval.vector_store import vector_search, get_all_chunks_for_document
+from app.retrieval.bm25_search import bm25_search
+ 
+RRF_K = 60  # standard constant used in reciprocal rank fusion
+ 
+ 
+def hybrid_retrieve(document_id: int, query: str, top_k: int = RETRIEVAL_TOP_K):
+    query_embedding = embed_query(query)
+ 
+    vector_results = vector_search(document_id, query_embedding, top_k)
+    all_chunks = get_all_chunks_for_document(document_id)
+    bm25_results = bm25_search(all_chunks, query, top_k)
+ 
+    # Reciprocal rank fusion: score = sum of 1 / (rank + RRF_K) across both lists
     scores: dict[int, float] = {}
-    if matching:
-        bm25 = BM25Okapi(corpus).get_scores(query_tokens)
-        top_matches = sorted(matching, key=lambda index: (-bm25[index], index))
-        for rank, index in enumerate(top_matches[:RETRIEVAL_TOP_K], start=1):
-            scores[chunks[index]["start_offset"]] = 1 / (60 + rank)
+    chunk_lookup: dict[int, dict] = {}
+ 
+    for rank, chunk in enumerate(vector_results):
+        scores[chunk["id"]] = scores.get(chunk["id"], 0) + 1 / (rank + RRF_K)
+        chunk_lookup[chunk["id"]] = chunk
+ 
+    for rank, chunk in enumerate(bm25_results):
+        scores[chunk["id"]] = scores.get(chunk["id"], 0) + 1 / (rank + RRF_K)
+        chunk_lookup.setdefault(chunk["id"], chunk)
+ 
+    ranked_ids = sorted(scores.keys(), key=lambda cid: scores[cid], reverse=True)
+    fused_results = [chunk_lookup[cid] for cid in ranked_ids[:top_k]]
+ 
+    return fused_results
 
-    for rank, offset in enumerate(vector_offsets, start=1):
-        scores[offset] = scores.get(offset, 0) + 1 / (60 + rank)
 
-    by_offset = {chunk["start_offset"]: chunk for chunk in chunks}
-    combined = sorted(scores, key=lambda offset: (-scores[offset], offset))
-    return [by_offset[offset] for offset in combined[:RETRIEVAL_TOP_K]]

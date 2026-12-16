@@ -1,22 +1,30 @@
-BEGIN;
-
+-- Run this once against your Postgres database to set everything up.
+-- Requires the pgvector extension (see README for install instructions).
+ 
 CREATE EXTENSION IF NOT EXISTS vector;
-
+ 
 CREATE TABLE IF NOT EXISTS documents (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    filename text NOT NULL,
-    full_text text NOT NULL,
-    pages jsonb NOT NULL CHECK (jsonb_typeof(pages) = 'array'),
-    embedding_model text NOT NULL
+    id SERIAL PRIMARY KEY,
+    filename TEXT NOT NULL,
+    uploaded_at TIMESTAMP DEFAULT now()
 );
-
+ 
+-- Each row is one chunk of a document, with its exact character offsets
+-- in the original extracted text. This offset is what lets the system
+-- highlight the precise source span behind every generated claim.
 CREATE TABLE IF NOT EXISTS chunks (
-    document_id bigint NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    start_offset integer NOT NULL CHECK (start_offset >= 0),
-    end_offset integer NOT NULL CHECK (end_offset > start_offset),
-    text text NOT NULL CHECK (char_length(text) = end_offset - start_offset),
-    embedding vector NOT NULL,
-    PRIMARY KEY (document_id, start_offset)
+    id SERIAL PRIMARY KEY,
+    document_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    start_offset INTEGER NOT NULL,
+    end_offset INTEGER NOT NULL,
+    embedding VECTOR(384)  -- 384 = output size of BAAI/bge-small-en-v1.5; change if you swap models
 );
-
-COMMIT;
+ 
+-- Speeds up vector similarity search (cosine distance).
+CREATE INDEX IF NOT EXISTS chunks_embedding_idx
+    ON chunks USING ivfflat (embedding vector_cosine_ops)
+    WITH (lists = 100);
+ 
+CREATE INDEX IF NOT EXISTS chunks_document_id_idx ON chunks (document_id);
